@@ -263,9 +263,13 @@ else
     # Deliberately do nothing
     announce_stop "Finding the cache directory: Using specified name"
 fi
-# A private directory dies with this run; a shared one is split by OS image.
-if [ -z "${DELETE_PRIVATE_TMPDIR}" ] && ! use_workdir_for_gold_master; then
-    die "Could not set up a cache for ${GOLD_MASTER_OS_FILE} in ${RPI_SB_WORKDIR}"
+# A private directory dies with this run; a shared one is split by OS image
+# and by the settings the cached files are built with.
+if [ -z "${DELETE_PRIVATE_TMPDIR}" ]; then
+    IMAGE_CACHE_SETTINGS="$(image_cache_settings fde-provisioner)" ||
+        die "Could not read the files the cached OS images are built from"
+    use_workdir_for_gold_master "${IMAGE_CACHE_SETTINGS}" ||
+        die "Could not set up a cache for ${GOLD_MASTER_OS_FILE} in ${RPI_SB_WORKDIR}"
 fi
 
 augment_initramfs() {

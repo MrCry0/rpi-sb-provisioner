@@ -385,12 +385,12 @@ class ImageCaches(UITest):
             f"systemctl stop uitest-cache-hold 2>/dev/null; rm -rf {self.WORKDIR} {IMAGES}/uitest-cache*",
             check=False))
 
-    def cache_for(self, image):
+    def cache_for(self, image, settings=""):
         """The directory a provisioning run would cache in, for image now."""
         return self.station.sh(f"""
             . /usr/bin/rpi-sb-common.sh
             GOLD_MASTER_OS_FILE={IMAGES}/{image} RPI_SB_WORKDIR={self.WORKDIR}
-            use_workdir_for_gold_master || exit 1
+            use_workdir_for_gold_master {settings} || exit 1
             touch "$RPI_SB_WORKDIR/rootfs-temporary.simg"
             echo "$RPI_SB_WORKDIR"
         """).strip()
@@ -425,6 +425,47 @@ class ImageCaches(UITest):
         self.station.sh("systemctl stop uitest-cache-hold")
         self.cache_for("uitest-cache.img")
         self.assertEqual("no", self.station.sh(f"test -e {first} && echo yes || echo no").strip())
+
+    def test_other_settings_get_their_own_cache(self):
+        # A run started before a key change and one started after it, on the
+        # same image: neither may flash, or delete, the other's files.
+        self.replace("uitest-cache.img")
+        before = self.cache_for("uitest-cache.img", "1111111111111111")
+        self.station.sh(f"systemd-run --quiet --collect --unit=uitest-cache-hold flock -s {before}/.in-use sleep 600"
+                        f" && sleep 1")
+        after = self.cache_for("uitest-cache.img", "2222222222222222")
+        self.assertNotEqual(before, after)
+        self.assertEqual("yes", self.station.sh(f"test -e {before}/rootfs-temporary.simg && echo yes || echo no").strip(),
+                         "the run on the old settings keeps its cache")
+        self.assertEqual(after, self.cache_for("uitest-cache.img", "2222222222222222"),
+                         "the same settings keep their cache")
+
+    def settings(self, **env):
+        """image_cache_settings for a run with the given variables, against
+        stand-in initramfs, config.txt and key files."""
+        assignments = " ".join(f"{k}={v}" for k, v in env.items())
+        return self.station.sh(f"""
+            . /usr/bin/rpi-sb-common.sh
+            W={self.WORKDIR}
+            echo initramfs > $W/cryptroot; echo config > $W/config.txt
+            echo key-one > $W/key-one; echo key-two > $W/key-two
+            mkdir -p $W/elsewhere && cp $W/key-one $W/elsewhere/key-one
+            get_cryptroot() {{ echo $W/cryptroot; }}
+            get_fastboot_config_file() {{ echo $W/config.txt; }}
+            RPI_DEVICE_FAMILY=5 RPI_DEVICE_STORAGE_TYPE=mmcblk0 CUSTOMER_PUBLIC_KEY_FILE=$W/key-one
+            {assignments}
+            image_cache_settings sb-provisioner
+        """).strip()
+
+    def test_cache_settings_follow_what_the_cache_is_built_from(self):
+        base = self.settings()
+        self.assertRegex(base, r"^[0-9a-f]{16}$")
+        self.assertEqual(base, self.settings(), "the same inputs keep the cache")
+        self.assertEqual(base, self.settings(CUSTOMER_PUBLIC_KEY_FILE="$W/elsewhere/key-one"),
+                         "each run writes the key to a new temporary file, so only its content counts")
+        self.assertNotEqual(base, self.settings(CUSTOMER_PUBLIC_KEY_FILE="$W/key-two"), "the signing key")
+        self.assertNotEqual(base, self.settings(RPI_DEVICE_STORAGE_TYPE="nvme0n1"), "the storage type")
+        self.assertNotEqual(base, self.settings(RPI_DEVICE_FAMILY="4"), "the device family")
 
 
 class BootPackages(UITest):
