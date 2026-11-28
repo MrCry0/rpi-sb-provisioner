@@ -204,3 +204,92 @@ class BootloaderConfig(UITest):
         self.b.press(self.b.el("#RPI_DEVICE_BOOT_ORDER_MATCH_STORAGE"))
         self.assertIn("SD/eMMC → NVMe → USB → Restart", order(), "eMMC moved to the front")
         self.assertEqual("SD/eMMC", self.tile("custom").find_element("css selector", ".order-promoted").text)
+
+
+class BootloaderCaches(UITest):
+    """Bootstrap's cached bootloaders, driven through rpi-sb-common.sh against
+    stand-in firmware, configuration and keys."""
+    W = "/srv/rpi-sb-provisioner/uitest-bootloader"
+
+    def setUp(self):
+        super().setUp()
+        self.station.sh(f"rm -rf {self.W} && install -d -m 0700 {self.W}")
+        self.addCleanup(lambda: self.station.sh(
+            f"systemctl stop uitest-bootloader-hold 2>/dev/null; rm -rf {self.W}", check=False))
+
+    def run_common(self, script, **env):
+        assignments = "\n".join(f"{k}={v}" for k, v in env.items())
+        return self.station.sh(f"""
+            . /usr/bin/rpi-sb-common.sh
+            W={self.W}
+            FIRMWARE_ROOT=$W/bootloader FIRMWARE_RELEASE_STATUS=latest
+            for f in 2711:524288 2712:2097152; do
+                d=$W/bootloader-${{f%:*}}/latest; mkdir -p $d
+                [ -e $d/recovery.bin ] || echo recovery > $d/recovery.bin
+                [ -e $d/pieeprom-2025-01-01.bin ] || truncate -s ${{f#*:}} $d/pieeprom-2025-01-01.bin
+            done
+            [ -e $W/bootloader.conf ] || echo '[all]' > $W/bootloader.conf
+            echo key-one > $W/key-one; echo key-two > $W/key-two
+            mkdir -p $W/elsewhere && cp $W/key-one $W/elsewhere/key-one
+            TARGET_DEVICE_FAMILY=2712 RPI_DEVICE_BOOTLOADER_CONFIG_FILE=$W/bootloader.conf
+            CUSTOMER_PUBLIC_KEY_FILE=$W/key-one RPI_DEVICE_FIRMWARE_FILE=
+            RPI_DEVICE_LOCK_JTAG= RPI_DEVICE_EEPROM_WP_SET= RPI_DEVICE_RPIBOOT_GPIO=
+            {assignments}
+            {script}
+        """).strip()
+
+    def settings(self, style="secure", **env):
+        return self.run_common(f"bootloader_cache_settings {style}", **env)
+
+    def cache_for(self, **env):
+        return self.run_common("""
+            RPI_SB_WORKDIR=$W/workdir; mkdir -p $RPI_SB_WORKDIR
+            use_bootloader_cache secure-bootloader secure || exit 1
+            touch "${BOOTLOADER_CACHE_DIRECTORY}pieeprom.bin"
+            echo "${BOOTLOADER_CACHE_DIRECTORY%/}"
+        """, **env)
+
+    def test_settings_follow_what_the_bootloader_is_built_from(self):
+        base = self.settings()
+        self.assertRegex(base, r"^[0-9a-f]{16}$")
+        self.assertEqual(base, self.settings(), "the same inputs keep the cache")
+        self.assertEqual(base, self.settings(CUSTOMER_PUBLIC_KEY_FILE="$W/elsewhere/key-one"),
+                         "each run writes the key to a new temporary file, so only its content counts")
+        changes = {
+            "the signing key": {"CUSTOMER_PUBLIC_KEY_FILE": "$W/key-two"},
+            "the device family": {"TARGET_DEVICE_FAMILY": "2711"},
+            "a selected firmware file": {"RPI_DEVICE_FIRMWARE_FILE":
+                                         "$W/bootloader-2712/latest/x.bin; echo other > $RPI_DEVICE_FIRMWARE_FILE"},
+            "JTAG lock": {"RPI_DEVICE_LOCK_JTAG": "1"},
+            "EEPROM write protect": {"RPI_DEVICE_EEPROM_WP_SET": "1"},
+            "the RPIBOOT GPIO": {"RPI_DEVICE_RPIBOOT_GPIO": "8"},
+            "the style": {},
+        }
+        for what, env in changes.items():
+            style = "naked" if what == "the style" else "secure"
+            self.assertNotEqual(base, self.settings(style, **env), what)
+
+        self.station.sh(f"echo 'BOOT_ORDER=0xf41' >> {self.W}/bootloader.conf")
+        self.assertNotEqual(base, self.settings(), "the bootloader configuration")
+        conf = self.settings()
+        self.station.sh(f"head -c 2097152 /dev/urandom > {self.W}/bootloader-2712/latest/pieeprom-2026-01-01.bin")
+        self.assertNotEqual(conf, self.settings(), "a newer EEPROM image in the firmware directory")
+        self.assertEqual(self.settings("naked"), self.settings("naked", CUSTOMER_PUBLIC_KEY_FILE="$W/key-two"),
+                         "an unsigned bootloader does not depend on the key")
+
+    def test_other_settings_get_their_own_cache(self):
+        self.station.sh(f"mkdir -p {self.W}/workdir/secure-bootloader && touch {self.W}/workdir/secure-bootloader/config.txt")
+        before = self.cache_for()
+        self.assertEqual("no", self.station.sh(f"test -e {self.W}/workdir/secure-bootloader && echo yes || echo no").strip(),
+                         "the cache from before it was keyed was built with unknown settings")
+        self.assertEqual(before, self.cache_for(), "the same settings keep their cache")
+        self.station.sh(f"systemd-run --quiet --collect --unit=uitest-bootloader-hold flock -s {before}/.in-use sleep 600"
+                        f" && sleep 1")
+        after = self.cache_for(CUSTOMER_PUBLIC_KEY_FILE="$W/key-two")
+        self.assertNotEqual(before, after)
+        self.assertEqual("yes", self.station.sh(f"test -e {before}/pieeprom.bin && echo yes || echo no").strip(),
+                         "a run still serving the old bootloader keeps it")
+        self.station.sh("systemctl stop uitest-bootloader-hold")
+        self.cache_for(CUSTOMER_PUBLIC_KEY_FILE="$W/key-two")
+        self.assertEqual("no", self.station.sh(f"test -e {before} && echo yes || echo no").strip(),
+                         "nothing holds the old cache, so it goes")

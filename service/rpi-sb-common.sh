@@ -1136,6 +1136,80 @@ fastboot_assets_identity() {
     printf '%s %s\n' "$(printf '%s\n' "${_fai}" | cut -d' ' -f1 | tr '\n' ' ')" "${TARGET_DEVICE_FAMILY}"
 }
 
+# latest_eeprom_image ${firmware_dir} ${eeprom_size}
+#
+# Prints the newest pieeprom-YYYY-MM-DD.bin of that size in the directory,
+# which bootstrap uses when no firmware file is selected, or nothing.
+latest_eeprom_image() {
+    find "$1/" -maxdepth 1 -type f -follow -size "$2c" \
+        -regex ".*/pieeprom-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].bin" | sort -r | head -n1
+}
+
+# bootloader_cache_settings ${style}
+#
+# Prints a short hash of what bootstrap's cached bootloader for this board is
+# built from: the style (secure or naked), the device family, the bootloader
+# configuration, the recovery code and EEPROM image it starts from, the
+# customer public key when signing, and the OTP settings its config.txt asks
+# for. Needs FIRMWARE_ROOT, FIRMWARE_RELEASE_STATUS and the configuration
+# prepare_bootloader_config left in RPI_DEVICE_BOOTLOADER_CONFIG_FILE.
+bootloader_cache_settings() {
+    case "${TARGET_DEVICE_FAMILY}" in
+        2711) _bcs_size=524288 ;;
+        2712) _bcs_size=2097152 ;;
+        *) return 1 ;;
+    esac
+    _bcs_fw="${FIRMWARE_ROOT}-${TARGET_DEVICE_FAMILY}/${FIRMWARE_RELEASE_STATUS}"
+    if [ -n "${RPI_DEVICE_FIRMWARE_FILE}" ] && [ -f "${RPI_DEVICE_FIRMWARE_FILE}" ]; then
+        _bcs_eeprom="${RPI_DEVICE_FIRMWARE_FILE}"
+    else
+        _bcs_eeprom="$(latest_eeprom_image "${_bcs_fw}" "${_bcs_size}")"
+    fi
+    _bcs="$1 family=${TARGET_DEVICE_FAMILY} jtag=${RPI_DEVICE_LOCK_JTAG} wp=${RPI_DEVICE_EEPROM_WP_SET}"
+    _bcs="${_bcs} gpio=${RPI_DEVICE_RPIBOOT_GPIO}"
+    _bcs="${_bcs} config=$(file_digest "${RPI_DEVICE_BOOTLOADER_CONFIG_FILE}")" || return 1
+    _bcs="${_bcs} recovery=$(file_digest "${_bcs_fw}/recovery.bin")" || return 1
+    if [ -n "${_bcs_eeprom}" ]; then
+        _bcs="${_bcs} eeprom=$(file_digest "${_bcs_eeprom}")" || return 1
+    fi
+    if [ "$1" = secure ] && [ -n "${CUSTOMER_PUBLIC_KEY_FILE}" ]; then
+        _bcs="${_bcs} key=$(file_digest "${CUSTOMER_PUBLIC_KEY_FILE}")" || return 1
+    fi
+    printf '%s\n' "${_bcs}" | sha256sum | cut -c1-16
+}
+
+# use_bootloader_cache ${name} ${style}
+#
+# Sets BOOTLOADER_CACHE_DIRECTORY to ${RPI_SB_WORKDIR}/${name}-<settings>/,
+# named by bootloader_cache_settings, so a bootloader built with another key,
+# firmware, family or configuration is never served from the cache, and a run
+# still serving one keeps it. Holds it shared, on fd 6, until this script
+# exits, and removes the name's other caches once no run holds them.
+use_bootloader_cache() {
+    _ubc_id="$(bootloader_cache_settings "$2")" || return 1
+    _ubc_dir="${RPI_SB_WORKDIR}/$1-${_ubc_id}"
+    _ubc_try=0
+    while :; do
+        mkdir -p "${_ubc_dir}" || return 1
+        command exec 6>>"${_ubc_dir}/.in-use" || return 1
+        flock -s 6 || return 1
+        # Another run's sweep may have removed it between mkdir and lock.
+        [ "$(stat -c %i "${_ubc_dir}/.in-use" 2>/dev/null)" = "$(stat -L -c %i "/proc/$$/fd/6")" ] && break
+        _ubc_try=$((_ubc_try + 1))
+        [ "${_ubc_try}" -lt 5 ] || return 1
+    done
+
+    for _ubc_old in "${RPI_SB_WORKDIR}/$1"-*; do
+        [ -d "${_ubc_old}" ] && [ "${_ubc_old}" != "${_ubc_dir}" ] || continue
+        flock -n -x "${_ubc_old}/.in-use" rm -rf "${_ubc_old}" 2>/dev/null || true
+    done
+    # The cache from before it was keyed: built with unknown settings.
+    rm -rf "${RPI_SB_WORKDIR:?}/$1"
+
+    # shellcheck disable=SC2034 # read by bootstrap
+    BOOTLOADER_CACHE_DIRECTORY="${_ubc_dir}/"
+}
+
 # rpiboot succeeds once the board has its files, whether or not it then boots
 # them: a board that refuses boot.img stops with an LED code, gone from USB.
 # So bootstrap waits for the fastboot gadget on the board's port, and says why
@@ -1191,7 +1265,7 @@ read_board_mfg_version() {
     _mv_dir=$(mktemp -d "${RPI_SB_WORKDIR}/mfg-version.XXXXXX")
     for _mv_f in "$1"/*; do
         case "$(basename "${_mv_f}")" in
-            pieeprom.*|config.txt|bootloader.sha256) ;;
+            pieeprom.*|config.txt) ;;
             *) cp -a "${_mv_f}" "${_mv_dir}/" ;;
         esac
     done

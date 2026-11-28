@@ -410,15 +410,14 @@ enforceSecureBootloaderConfig() {
     #echo "eeprom_write_protect=1" >> "${RPI_SB_WORKDIR}/config.txt"
 }
 
-# Arguments: $1 = secure or naked, $2 = the cached bootloader directory.
+# Arguments: $1 = secure or naked.
 #
 # The configuration is the file in RPI_DEVICE_BOOTLOADER_CONFIG_FILE -- the
 # Options page's custom one, or any other -- else the package default for the
 # style. Bootstrap adds to it, so it works on a private copy: it used to change
-# the chosen file, the defaults included. A cache built from another
-# configuration is discarded, EEPROM image and signature too.
+# the chosen file, the defaults included. The bootloader cache is named by the
+# result (use_bootloader_cache), so another configuration gets its own.
 prepare_bootloader_config() {
-    _bc_dir="$2"
     if [ -n "${RPI_DEVICE_BOOTLOADER_CONFIG_FILE}" ]; then
         _bc_src="${RPI_DEVICE_BOOTLOADER_CONFIG_FILE}"
     else
@@ -447,11 +446,6 @@ prepare_bootloader_config() {
         sed -i '/bootloader_allow_mfg_downgrade/d' "${RPI_DEVICE_BOOTLOADER_CONFIG_FILE}"
     fi
     maybe_reorder_boot_order_for_storage "${RPI_DEVICE_BOOTLOADER_CONFIG_FILE}"
-    BOOTLOADER_CONFIG_SHA256="$(sha256sum < "${RPI_DEVICE_BOOTLOADER_CONFIG_FILE}" | cut -d ' ' -f 1)"
-    if [ -f "${_bc_dir}/config.txt" ] && [ "$(cat "${_bc_dir}/bootloader.sha256" 2>/dev/null)" != "${BOOTLOADER_CONFIG_SHA256}" ]; then
-        log "Bootloader configuration differs from the one the cached bootloader was built with; rebuilding"
-        rm -f "${_bc_dir}/config.txt" "${_bc_dir}/pieeprom.bin" "${_bc_dir}/pieeprom.sig" "${_bc_dir}/bootloader.sha256"
-    fi
 }
 
 # Arguments: $1 = the cached secure bootloader directory.
@@ -665,8 +659,7 @@ getBootloaderUpdateVersion() {
    fi
    
    # Fall back to automatic selection from release channel
-   match=".*/pieeprom-[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].bin"
-   latest="$(find "${FIRMWARE_IMAGE_DIR}/" -maxdepth 1 -type f -follow -size "${EEPROM_SIZE}c" -regex "${match}" | sort -r | head -n1)"
+   latest="$(latest_eeprom_image "${FIRMWARE_IMAGE_DIR}" "${EEPROM_SIZE}")"
    if [ -f "${latest}" ]; then
       BOOTLOADER_UPDATE_VERSION=$(strings "${latest}" | grep BUILD_TIMESTAMP | sed 's/.*=//g')
       BOOTLOADER_UPDATE_IMAGE="${latest}"
@@ -799,9 +792,12 @@ fi
 # Determine if we're enforcing secure boot, and if so, prepare the environment & eeprom accordingly.
 if [ "$ALLOW_SIGNED_BOOT" -eq 1 ]; then 
     if [ "${PROVISIONING_STYLE}" = "secure-boot" ]; then
-        SECURE_BOOTLOADER_DIRECTORY="${RPI_SB_WORKDIR}/secure-bootloader/"
-        mkdir -p "${SECURE_BOOTLOADER_DIRECTORY}"
-        prepare_bootloader_config secure "${SECURE_BOOTLOADER_DIRECTORY}"
+        prepare_bootloader_config secure
+        if ! use_bootloader_cache secure-bootloader secure; then
+            record_state "${TARGET_DEVICE_SERIAL}" "${BOOTSTRAP_ABORTED}" "${TARGET_USB_PATH}"
+            die "Could not set up a cache for the secure bootloader in ${RPI_SB_WORKDIR}"
+        fi
+        SECURE_BOOTLOADER_DIRECTORY="${BOOTLOADER_CACHE_DIRECTORY}"
         if [ -f "${SECURE_BOOTLOADER_DIRECTORY}/config.txt" ]; then
             log "Secure bootloader directory already exists, skipping setup"
             if [ "${SPECIAL_FLAG_REPROVISION_DEVICE}" -eq 1 ]; then
@@ -932,7 +928,6 @@ if [ "$ALLOW_SIGNED_BOOT" -eq 1 ]; then
 
                 # This directive informs the bootloader to write the public key into OTP
                 echo "program_pubkey=1" > "${SECURE_BOOTLOADER_DIRECTORY}/config.txt"
-                echo "${BOOTLOADER_CONFIG_SHA256}" > "${SECURE_BOOTLOADER_DIRECTORY}/bootloader.sha256"
                 # Force the post-recovery reboot back into RPIBOOT so the next
                 # phase (fastboot bootstrap) can attach over USB.
                 echo "set_reboot_order=0x3" >> "${SECURE_BOOTLOADER_DIRECTORY}/config.txt"
@@ -1038,9 +1033,12 @@ if [ "$ALLOW_SIGNED_BOOT" -eq 1 ]; then
         # For non-secure-boot provisioning on 2711/2712, still update EEPROM but without signing
         case ${TARGET_DEVICE_FAMILY} in
             2712|2711)
-                NON_SECURE_BOOTLOADER_DIRECTORY="${RPI_SB_WORKDIR}/non-secure-bootloader/"
-                mkdir -p "${NON_SECURE_BOOTLOADER_DIRECTORY}"
-                prepare_bootloader_config naked "${NON_SECURE_BOOTLOADER_DIRECTORY}"
+                prepare_bootloader_config naked
+                if ! use_bootloader_cache non-secure-bootloader naked; then
+                    record_state "${TARGET_DEVICE_SERIAL}" "${BOOTSTRAP_ABORTED}" "${TARGET_USB_PATH}"
+                    die "Could not set up a cache for the bootloader in ${RPI_SB_WORKDIR}"
+                fi
+                NON_SECURE_BOOTLOADER_DIRECTORY="${BOOTLOADER_CACHE_DIRECTORY}"
                 
                 if [ ! -f "${NON_SECURE_BOOTLOADER_DIRECTORY}/config.txt" ]; then
                     # NB: config.txt is the marker this branch uses to decide the
@@ -1131,7 +1129,6 @@ if [ "$ALLOW_SIGNED_BOOT" -eq 1 ]; then
                     # next phase (fastboot bootstrap) can attach over USB.
                     echo "set_reboot_order=0x3" > "${NON_SECURE_BOOTLOADER_DIRECTORY}/config.txt"
                     echo "recovery_reboot=1" >> "${NON_SECURE_BOOTLOADER_DIRECTORY}/config.txt"
-                    echo "${BOOTLOADER_CONFIG_SHA256}" > "${NON_SECURE_BOOTLOADER_DIRECTORY}/bootloader.sha256"
                     
                     record_progress "EEPROM-UPDATING"
                     log "Updating EEPROM to latest version"
