@@ -1019,18 +1019,52 @@ hold_gold_master_os() {
     flock -s -w 30 8
 }
 
-# use_workdir_for_gold_master
+# image_cache_settings ${provisioner}
+#
+# Prints a short hash of what, besides the OS image, the files a provisioner
+# caches per image are built from: the provisioner itself, the device family,
+# the storage type written into the initramfs, the pre-boot authentication
+# initramfs, the fastboot config.txt, the customer public key when one is in
+# use, and the provisioner's bootfs-mounted and rootfs-mounted hooks while
+# they are enabled. Needs get_cryptroot and get_fastboot_config_file.
+image_cache_settings() {
+    _ics="$1 family=${RPI_DEVICE_FAMILY} storage=${RPI_DEVICE_STORAGE_TYPE}"
+    _ics="${_ics} initramfs=$(file_digest "$(get_cryptroot)")" || return 1
+    _ics="${_ics} config=$(file_digest "$(get_fastboot_config_file)")" || return 1
+    if [ -n "${CUSTOMER_PUBLIC_KEY_FILE}" ]; then
+        _ics="${_ics} key=$(file_digest "${CUSTOMER_PUBLIC_KEY_FILE}")" || return 1
+    fi
+    for _ics_stage in bootfs-mounted rootfs-mounted; do
+        _ics_hook="/etc/rpi-sb-provisioner/scripts/$1-${_ics_stage}.sh"
+        if [ -f "${_ics_hook}" ] && [ -x "${_ics_hook}" ]; then
+            _ics="${_ics} ${_ics_stage}=$(file_digest "${_ics_hook}")" || return 1
+        fi
+    done
+    printf '%s\n' "${_ics}" | sha256sum | cut -c1-16
+}
+
+# file_digest ${path}
+#
+# Prints the sha256 of a file's content, without its name: the customer public
+# key, for one, is a new temporary file on every run.
+file_digest() {
+    _fd="$(sha256sum < "$1")" || return 1
+    printf '%s\n' "${_fd%% *}"
+}
+
+# use_workdir_for_gold_master [${settings}]
 #
 # Points RPI_SB_WORKDIR at a cache for this OS image alone, named by its
-# identity, so a replaced or newly selected image starts with an empty cache
-# rather than flashing another's. Holds the cache shared, on fd 7, until this
-# script exits, and removes other images' caches once no run holds them. Call
-# with the image held, after RPI_SB_WORKDIR has been checked.
+# identity and, if given, the settings it is built with (image_cache_settings),
+# so a replaced or newly selected image, or a run with other settings, starts
+# with an empty cache rather than flashing another's. Holds the cache shared,
+# on fd 7, until this script exits, and removes other caches once no run holds
+# them. Call with the image held, after RPI_SB_WORKDIR has been checked.
 use_workdir_for_gold_master() {
     _uwg_id="$(os_image_identity "${GOLD_MASTER_OS_FILE}")"
     [ -n "${_uwg_id}" ] || return 1
     _uwg_parent="${RPI_SB_WORKDIR}"
-    _uwg_dir="${_uwg_parent}/image-$(printf '%s' "${_uwg_id}" | tr ':.' '--')"
+    _uwg_dir="${_uwg_parent}/image-$(printf '%s' "${_uwg_id}" | tr ':.' '--')${1:+-$1}"
     _uwg_try=0
     while :; do
         mkdir -p "${_uwg_dir}" || return 1
