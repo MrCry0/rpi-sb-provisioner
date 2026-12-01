@@ -1,3 +1,13 @@
+rpi-sb-provisioner (2.4.0+flashpipe1) unstable; urgency=medium
+
+  * Rebuild the pi5-family fastboot gadget with fastbootd from
+    raspberrypi/rpi-fastbootd#32 (db0d191), so the deferred flash writes
+    the provisioners already ask for are offered by the device. The boot
+    FAT is 128 KiB larger to hold the new initramfs. The pi4-family and
+    other gadgets are unchanged.
+
+ -- Oleksandr Suvorov <cryosay@gmail.com>  Tue, 01 Dec 2026 10:28:39 +0200
+
 rpi-sb-provisioner (2.4.0) unstable; urgency=high
 
   * UPGRADING FROM 2.3: the web UI now needs signing in, so check these
